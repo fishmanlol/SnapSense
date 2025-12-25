@@ -280,7 +280,7 @@ struct FloatingResultView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                 
-                                VStack(alignment: .leading, spacing: 8) {
+                                FlowLayout(spacing: 10) {
                                     ForEach(visionService.suggestedActions, id: \.self) { action in
                                         Button(action: {
                                             visionService.recordSuggestionClick(topic: action)
@@ -288,11 +288,12 @@ struct FloatingResultView: View {
                                         }) {
                                             Text(action)
                                                 .font(.caption)
-                                                .lineLimit(2)
+                                                .lineLimit(1)
                                                 .truncationMode(.tail)
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 8)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .frame(maxWidth: 260, alignment: .leading)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .background(Color.accentColor.opacity(0.15))
                                                 .foregroundColor(.accentColor)
                                                 .cornerRadius(10)
@@ -374,7 +375,9 @@ struct FlowLayout: Layout {
     var spacing: CGFloat = 8
     
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let result = FlowResult(in: proposal.width ?? 0, subviews: subviews, spacing: spacing)
+        // proposal.width 可能为 nil；用一个合理的默认值，避免宽度=0 导致全部换行/尺寸异常
+        let availableWidth = proposal.width ?? 360
+        let result = FlowResult(in: availableWidth, subviews: subviews, spacing: spacing)
         return result.size
     }
     
@@ -409,7 +412,8 @@ struct FlowLayout: Layout {
                 rowHeight = max(rowHeight, size.height)
                 x += size.width + spacing
                 
-                self.size.width = max(self.size.width, x)
+                // 记录最大行宽（去掉最后一个 spacing）
+                self.size.width = max(self.size.width, max(0, x - spacing))
             }
             
             self.size.height = y + rowHeight

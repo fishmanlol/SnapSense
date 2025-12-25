@@ -281,6 +281,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
                 mode = "图片模式"
             }
             self.logTime("OCR → \(mode)")
+            if let ocr = ocrResult {
+                print("📊 OCR: 覆盖率=\(String(format: "%.1f", ocr.textCoverage * 100))%")
+            }
             
             let userPrompt = (customPrompt?.isEmpty == false) ? customPrompt! : "帮我理解这个"
             
@@ -334,15 +337,15 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
             var minY: CGFloat = 1.0
             var maxY: CGFloat = 0.0
             
-            // 收集每行的高度
-            var lineHeights: [CGFloat] = []
+            // 收集每行在 y 方向的区间（用于合并重叠行，避免覆盖率 > 100%）
+            var yIntervals: [(start: CGFloat, end: CGFloat)] = []
             
             for observation in observations {
                 if let topCandidate = observation.topCandidates(1).first {
                     allText += topCandidate.string + "\n"
                     
                     let box = observation.boundingBox
-                    lineHeights.append(box.height)
+                    yIntervals.append((start: box.minY, end: box.maxY))
                     
                     // 更新内容区域边界
                     minX = min(minX, box.minX)
@@ -359,12 +362,29 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
             let contentHeight = maxY - minY
             let contentArea = Float(contentWidth * contentHeight)
             
-            // 每行的面积 = 内容区域宽度 × 该行高度（包含行内空白）
-            let totalLineHeight = lineHeights.reduce(0, +)
-            let totalTextArea = Float(contentWidth * totalLineHeight)
+            // 合并 y 区间，计算“行高总和”（包含行内空白，且不会重复计算重叠）
+            var mergedHeight: CGFloat = 0.0
+            if contentWidth > 0, contentHeight > 0, !yIntervals.isEmpty {
+                let sorted = yIntervals.sorted { $0.start < $1.start }
+                var current = sorted[0]
+                for interval in sorted.dropFirst() {
+                    if interval.start <= current.end {
+                        current.end = max(current.end, interval.end)
+                    } else {
+                        mergedHeight += max(0, current.end - current.start)
+                        current = interval
+                    }
+                }
+                mergedHeight += max(0, current.end - current.start)
+                
+                // mergedHeight 可能略大于 contentHeight（浮点误差），做上限保护
+                mergedHeight = min(mergedHeight, contentHeight)
+            }
             
-            // 文字在内容区域中的覆盖率
-            let textCoverageInContent = contentArea > 0.01 ? totalTextArea / contentArea : totalTextArea
+            // 文字在内容区域中的覆盖率（0~1），包含行内空白，但避免 > 1
+            let totalTextArea = Float(contentWidth * mergedHeight)
+            let rawCoverage = contentArea > 0.000001 ? (totalTextArea / contentArea) : 0.0
+            let textCoverageInContent = min(max(rawCoverage, 0.0), 1.0)
             
             let result = OCRResult(
                 text: allText.trimmingCharacters(in: .whitespacesAndNewlines),
