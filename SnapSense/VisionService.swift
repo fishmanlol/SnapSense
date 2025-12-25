@@ -20,9 +20,9 @@ struct OCRResult {
 struct ChatMessage: Identifiable {
     let id = UUID()
     let role: String  // "user", "assistant", or "divider"
-    let content: String
+    var content: String
     let timestamp: Date
-    var image: NSImage?  // 可选的截图
+    var image: NSImage? = nil  // 可选的截图
     
     var isUser: Bool { role == "user" }
     var isDivider: Bool { role == "divider" }
@@ -37,6 +37,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var lastTokenUsage: TokenUsage?  // Token 使用量
     @Published var lastRequestModel: String = "" // 本次请求实际使用的模型（用于 UI 展示，即使 API 不返回 usage）
     @Published var chatMessages: [ChatMessage] = []  // 当前 session 的聊天历史（用于 UI 显示）
+    
+    // 当前流式输出对应的 assistant 消息 id（用于原地更新，避免 UI “jump”）
+    private var streamingAssistantMessageID: UUID?
     
     private let baseURL = "https://api.openai.com/v1/chat/completions"
     
@@ -263,6 +266,16 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         // 保存当前截图用于显示在聊天历史
         currentAnalyzingImage = image
         
+        // 关键：新截图开始时就把截图插入聊天历史（预先占位），避免在结束时插入导致 ScrollView jump
+        var screenshotMsg = ChatMessage(role: "user", content: "", timestamp: Date())
+        screenshotMsg.image = image
+        chatMessages.append(screenshotMsg)
+        
+        // 同时插入一个 assistant 占位消息（后续流式会原地更新它的 content），避免结束时“替换视图”造成 jump
+        let assistantPlaceholder = ChatMessage(role: "assistant", content: "", timestamp: Date())
+        streamingAssistantMessageID = assistantPlaceholder.id
+        chatMessages.append(assistantPlaceholder)
+        
         usedTextMode = false
         lastTokenUsage = nil
         lastRequestModel = ""
@@ -481,6 +494,12 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
             self.recognizedText = "⚠️ 请先在设置中配置 OpenAI API Key"
             return
         }
+        
+        // UI：先把用户问题和 assistant 占位消息插入到聊天历史（避免结束时插入导致 jump）
+        chatMessages.append(ChatMessage(role: "user", content: question, timestamp: Date()))
+        let assistantPlaceholder = ChatMessage(role: "assistant", content: "", timestamp: Date())
+        streamingAssistantMessageID = assistantPlaceholder.id
+        chatMessages.append(assistantPlaceholder)
         
         // 如果之前用的是纯文字模式，继续用纯文字
         if usedTextMode && !currentOCRText.isEmpty {
@@ -723,7 +742,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
                                 self.logTime("首个 token 到达")
                             }
                             // 尝试实时提取 answer_markdown 内容
-                            self.recognizedText = self.extractAnswerFromPartialJSON(currentContent)
+                            let extracted = self.extractAnswerFromPartialJSON(currentContent)
+                            self.recognizedText = extracted
+                            self.updateStreamingAssistantMessage(extracted)
                         }
                     }
                 }
@@ -804,34 +825,16 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         self.conversationHistory.append(currentUserMessage)
         self.conversationHistory.append(["role": "assistant", "content": streamedContent])
         
-        // 判断是否是首次分析截图（新截图分析，不是 follow-up）
-        // 检查上一条消息是否是 divider 或者 chatMessages 为空
-        let isNewScreenshotAnalysis = chatMessages.isEmpty || chatMessages.last?.isDivider == true
-        
-        // 添加到 UI 聊天历史
-        if isNewScreenshotAnalysis {
-            // 首次分析截图，只显示截图，不需要文字
-            var userMsg = ChatMessage(role: "user", content: "", timestamp: Date())
-            userMsg.image = currentAnalyzingImage
-            self.chatMessages.append(userMsg)
-        } else {
-            // follow-up 问题，显示用户输入的问题
-            var userQuestion = ""
-            if let content = currentUserMessage["content"] as? String {
-                userQuestion = content
-            } else if let contentArray = currentUserMessage["content"] as? [[String: Any]] {
-                for item in contentArray {
-                    if let type = item["type"] as? String, type == "text",
-                       let text = item["text"] as? String {
-                        userQuestion = text
-                        break
-                    }
-                }
-            }
-            self.chatMessages.append(ChatMessage(role: "user", content: userQuestion, timestamp: Date()))
-        }
-        
-        self.chatMessages.append(ChatMessage(role: "assistant", content: finalAnswer, timestamp: Date()))
+        // 更新 UI 聊天历史：把占位 assistant 消息更新为最终答案（不在结束时追加新消息，避免 jump）
+        self.updateStreamingAssistantMessage(finalAnswer)
+        self.streamingAssistantMessageID = nil
+    }
+    
+    // 原地更新正在流式输出的 assistant 消息内容
+    private func updateStreamingAssistantMessage(_ content: String) {
+        guard let id = streamingAssistantMessageID else { return }
+        guard let index = chatMessages.firstIndex(where: { $0.id == id }) else { return }
+        chatMessages[index].content = content
     }
     
     private func handleAPIResponse(data: Data, userMessage: [String: Any], model: String = "gpt-4o") {

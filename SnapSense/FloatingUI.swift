@@ -216,17 +216,7 @@ struct FloatingResultView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
             
-            // 2. 截图预览（可折叠）
-            if let image = captureService.lastCapturedImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 120)
-                    .frame(maxWidth: .infinity)
-                    .cornerRadius(8)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-            }
+            // 2. 顶部截图预览已移除：截图会出现在聊天历史里
             
             Divider()
                 .padding(.horizontal, 12)
@@ -240,47 +230,16 @@ struct FloatingResultView: View {
                             ChatBubbleView(message: message)
                         }
                         
-                        // 流式输出：当前正在生成的回答
-                        if visionService.isProcessing || !visionService.recognizedText.isEmpty {
-                            if visionService.recognizedText.isEmpty {
-                                HStack(spacing: 10) {
-                                    ProgressView()
-                                        .scaleEffect(0.8)
-                                    Text("思考中...")
-                                        .font(.body)
-                                        .foregroundColor(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 20)
-                            } else if visionService.chatMessages.isEmpty || visionService.chatMessages.last?.content != visionService.recognizedText {
-                                // 只在还没添加到历史时显示流式内容
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Markdown(visionService.recognizedText)
-                                        .textSelection(.enabled)
-                                        .markdownTheme(.docC)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    
-                                    if visionService.isProcessing {
-                                        Text("●")
-                                            .font(.caption)
-                                            .foregroundColor(.accentColor)
-                                            .opacity(0.8)
-                                    }
-                                }
-                                .padding(12)
-                                .background(Color(.windowBackgroundColor).opacity(0.5))
-                                .cornerRadius(12)
-                            }
-                        }
-                        
-                        // 建议按钮（只在最后显示）
-                        if !visionService.suggestedActions.isEmpty && !visionService.isProcessing {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("💡 深入了解")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                
-                                FlowLayout(spacing: 10) {
+                        // 1) suggestions：占位留空间，但视觉上隐藏；有 suggestions 且完成生成后再显示内容
+                        let showSuggestions = !visionService.suggestedActions.isEmpty && !visionService.isProcessing
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("💡 深入了解")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .opacity(showSuggestions ? 1.0 : 0.0)
+                            
+                            FlowLayout(spacing: 10) {
+                                if showSuggestions {
                                     ForEach(visionService.suggestedActions, id: \.self) { action in
                                         Button(action: {
                                             visionService.recordSuggestionClick(topic: action)
@@ -300,10 +259,38 @@ struct FloatingResultView: View {
                                         }
                                         .buttonStyle(.plain)
                                     }
+                                } else {
+                                    // 占位 chip：只用于占位高度，不可见
+                                    ForEach(["_", "_", "_"], id: \.self) { _ in
+                                        Text("placeholder")
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .frame(maxWidth: 260, alignment: .leading)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .opacity(0.0)
+                                    }
                                 }
                             }
-                            .padding(.top, 8)
                         }
+                        // 固定高度：从一开始就占位，避免显示时撑开导致 jump
+                        .frame(height: 78, alignment: .topLeading)
+                        .transaction { txn in
+                            txn.animation = nil
+                        }
+                        .padding(.top, 8)
+                        
+                        // 2) blue dot：始终占位，避免消失时高度变化导致 jump
+                        HStack {
+                            Text("●")
+                                .font(.caption)
+                                .foregroundColor(.accentColor)
+                                .opacity(visionService.isProcessing ? 0.8 : 0.0)
+                            Spacer()
+                        }
+                        .frame(height: 14)
+                        .padding(.top, 2)
                         
                         // 用于滚动到底部的锚点
                         Color.clear
@@ -316,15 +303,15 @@ struct FloatingResultView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .onChange(of: visionService.chatMessages.count) {
-                    withAnimation {
-                        scrollProxy.scrollTo("bottom", anchor: .bottom)
-                    }
+                    // 新增消息时不使用动画，避免插入截图/大块内容时出现跳动
+                    scrollProxy.scrollTo("bottom", anchor: .bottom)
                 }
                 .onChange(of: visionService.recognizedText) {
-                    withAnimation {
-                        scrollProxy.scrollTo("bottom", anchor: .bottom)
-                    }
+                    // 流式输出期间频繁更新 recognizedText：
+                    // 不要用动画滚动，否则在布局变化（例如 suggestions 插入）时容易出现“jump”
+                    scrollProxy.scrollTo("bottom", anchor: .bottom)
                 }
+                // suggestions 区域已固定高度占位，不需要再因为 suggestions 变化而 scrollTo（否则容易产生 jump）
             }
             
             Divider()
