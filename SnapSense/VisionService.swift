@@ -10,10 +10,22 @@ struct OCRResult {
     let lineCount: Int       // 识别出的文本行数
     
     var isTextOnly: Bool {
-        // 只看覆盖率：>= 80% 认为是纯文字
-        let result = textCoverage >= 0.8
+        // 只看覆盖率：>= 90% 认为是纯文字
+        let result = textCoverage >= 0.9
         return result
     }
+}
+
+// 聊天消息模型
+struct ChatMessage: Identifiable {
+    let id = UUID()
+    let role: String  // "user", "assistant", or "divider"
+    let content: String
+    let timestamp: Date
+    var image: NSImage?  // 可选的截图
+    
+    var isUser: Bool { role == "user" }
+    var isDivider: Bool { role == "divider" }
 }
 
 class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
@@ -24,6 +36,7 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var usedTextMode: Bool = false  // 标记是否使用了纯文字模式
     @Published var lastTokenUsage: TokenUsage?  // Token 使用量
     @Published var lastRequestModel: String = "" // 本次请求实际使用的模型（用于 UI 展示，即使 API 不返回 usage）
+    @Published var chatMessages: [ChatMessage] = []  // 当前 session 的聊天历史（用于 UI 显示）
     
     private let baseURL = "https://api.openai.com/v1/chat/completions"
     
@@ -131,6 +144,7 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
     private var conversationHistory: [[String: Any]] = []
     private var currentBase64Image: String = ""
     private var currentOCRText: String = ""
+    private var currentAnalyzingImage: NSImage?  // 当前正在分析的截图（用于显示在聊天历史中）
     
     private var apiKey: String {
         UserDefaults.standard.string(forKey: "openai_api_key") ?? ""
@@ -158,17 +172,19 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         \(profileContext)
         【你的任务】
         1. 先分类（内部判断，不要在回答中输出分类结果）：
-           - 代码/API/技术术语/专业名词（如 MTLDevice、viewDidLoad）
-           - 外语自然语言（文档、文章、说明文字）
-           - 用户母语文本
-           - 图片/图表/UI截图
-           - 错误信息
+            ⚠️ 分类优先级从高到低如下，一旦匹配高优先级，不得再按低优先级处理：
+
+            1) 错误信息
+            2) 代码 / API / 技术术语 / 专业名词
+            3) 图片 / 图表 / UI 截图（即使图片中包含外语文字）
+            4) 外语自然语言（仅当截图主要内容是“纯文本”时）
+            5) 用户母语文本
         
         2. 根据类型处理：
            - **代码/技术术语**：不翻译，直接解释其含义、用途、使用场景
            - **外语自然语言**：必须翻译成用户母语（\(userLanguage)），禁止返回原文！按原文格式翻译（保留换行、段落、列表），然后空一行用通俗语言讲解
            - **用户母语文本**：不翻译，直接分析要点
-           - **图片/图表**：不翻译，只给结论性信息（3-8 条要点）
+           - **图片/图表**：不翻译，只给结论性信息（3-8 条要点）。⚠️ 即使图片中包含完整的外语句子，也不得进行逐字翻译
            - **错误信息**：给出原因和解决方案
         
         3. 格式要求：
@@ -237,7 +253,16 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         isProcessing = true
         suggestedActions = []
         errorMessage = nil
-        conversationHistory = []
+        conversationHistory = []  // 清空 API 对话历史（用于上下文），但保留 UI 聊天历史
+        
+        // 如果有历史记录，添加分隔线
+        if !chatMessages.isEmpty {
+            chatMessages.append(ChatMessage(role: "divider", content: "", timestamp: Date()))
+        }
+        
+        // 保存当前截图用于显示在聊天历史
+        currentAnalyzingImage = image
+        
         usedTextMode = false
         lastTokenUsage = nil
         lastRequestModel = ""
@@ -742,7 +767,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
     // 流结束后处理
     private func finalizeStreamResponse() {
         // 尝试解析 JSON 格式的响应
+        var finalAnswer = streamedContent
         if let parsed = parseJSONOnlyResponse(streamedContent) {
+            finalAnswer = parsed.answer
             self.recognizedText = parsed.answer
             self.suggestedActions = parsed.suggestions
             
@@ -756,6 +783,35 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         // 更新对话历史
         self.conversationHistory.append(currentUserMessage)
         self.conversationHistory.append(["role": "assistant", "content": streamedContent])
+        
+        // 判断是否是首次分析截图（新截图分析，不是 follow-up）
+        // 检查上一条消息是否是 divider 或者 chatMessages 为空
+        let isNewScreenshotAnalysis = chatMessages.isEmpty || chatMessages.last?.isDivider == true
+        
+        // 添加到 UI 聊天历史
+        if isNewScreenshotAnalysis {
+            // 首次分析截图，只显示截图，不需要文字
+            var userMsg = ChatMessage(role: "user", content: "", timestamp: Date())
+            userMsg.image = currentAnalyzingImage
+            self.chatMessages.append(userMsg)
+        } else {
+            // follow-up 问题，显示用户输入的问题
+            var userQuestion = ""
+            if let content = currentUserMessage["content"] as? String {
+                userQuestion = content
+            } else if let contentArray = currentUserMessage["content"] as? [[String: Any]] {
+                for item in contentArray {
+                    if let type = item["type"] as? String, type == "text",
+                       let text = item["text"] as? String {
+                        userQuestion = text
+                        break
+                    }
+                }
+            }
+            self.chatMessages.append(ChatMessage(role: "user", content: userQuestion, timestamp: Date()))
+        }
+        
+        self.chatMessages.append(ChatMessage(role: "assistant", content: finalAnswer, timestamp: Date()))
     }
     
     private func handleAPIResponse(data: Data, userMessage: [String: Any], model: String = "gpt-4o") {

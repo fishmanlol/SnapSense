@@ -34,13 +34,14 @@ class FloatingPanel: NSPanel {
         )
         
         self.isFloatingPanel = true
-        self.level = .floating
+        self.level = .normal  // 允许被其他窗口覆盖
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
         self.backgroundColor = .clear
         self.hasShadow = true
         self.isOpaque = false
+        self.isMovableByWindowBackground = true  // 允许拖动整个窗口
         
         // 设置最小/最大尺寸
         self.minSize = NSSize(width: panelWidth, height: FloatingPanel.minHeight)
@@ -69,6 +70,80 @@ class FloatingPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         onDismiss?()
         orderOut(nil)
+    }
+}
+
+// 聊天气泡视图
+struct ChatBubbleView: View {
+    let message: ChatMessage
+    
+    private var timeString: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: message.timestamp)
+    }
+    
+    var body: some View {
+        if message.isDivider {
+            // 分隔线：表示新的截图分析
+            HStack(spacing: 12) {
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.3))
+                    .frame(height: 1)
+                Text("新截图 · \(timeString)")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.3))
+                    .frame(height: 1)
+            }
+            .padding(.vertical, 8)
+        } else {
+            HStack {
+                if message.isUser {
+                    Spacer(minLength: 50)
+                }
+                
+                VStack(alignment: message.isUser ? .trailing : .leading, spacing: 8) {
+                    // 如果有截图，显示截图
+                    if let image = message.image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 280, maxHeight: 180)
+                            .cornerRadius(12)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                            )
+                    }
+                    
+                    // 只有内容不为空时才显示文字气泡
+                    if !message.content.isEmpty {
+                        if message.isUser {
+                            Text(message.content)
+                                .font(.body)
+                                .padding(12)
+                                .background(Color.accentColor.opacity(0.2))
+                                .foregroundColor(.primary)
+                                .cornerRadius(16)
+                        } else {
+                            Markdown(message.content)
+                                .textSelection(.enabled)
+                                .markdownTheme(.docC)
+                                .padding(12)
+                                .background(Color(.windowBackgroundColor).opacity(0.5))
+                                .cornerRadius(16)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
+                
+                if !message.isUser {
+                    Spacer(minLength: 50)
+                }
+            }
+        }
     }
 }
 
@@ -156,40 +231,50 @@ struct FloatingResultView: View {
             Divider()
                 .padding(.horizontal, 12)
             
-            // 3. AI 分析结果
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // 流式输出：有内容就显示，即使还在处理中
-                    if visionService.recognizedText.isEmpty && visionService.isProcessing {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                            Text("思考中...")
-                                .font(.body)
-                                .foregroundColor(.secondary)
+            // 3. 聊天历史 + AI 分析结果
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        // 显示聊天历史
+                        ForEach(visionService.chatMessages) { message in
+                            ChatBubbleView(message: message)
                         }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 30)
-                    } else if !visionService.recognizedText.isEmpty {
-                        // 使用 MarkdownUI 渲染（支持完整 Markdown：标题、列表、代码块等）
-                        Markdown(visionService.recognizedText)
-                            .textSelection(.enabled)
-                            .markdownTheme(.docC)  // 使用 Apple Doc 风格主题
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         
-                        // 如果还在处理中，显示打字指示器
-                        if visionService.isProcessing {
-                            HStack(spacing: 4) {
-                                Text("●")
-                                    .font(.caption)
-                                    .foregroundColor(.accentColor)
-                                    .opacity(0.8)
+                        // 流式输出：当前正在生成的回答
+                        if visionService.isProcessing || !visionService.recognizedText.isEmpty {
+                            if visionService.recognizedText.isEmpty {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                        .scaleEffect(0.8)
+                                    Text("思考中...")
+                                        .font(.body)
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 20)
+                            } else if visionService.chatMessages.isEmpty || visionService.chatMessages.last?.content != visionService.recognizedText {
+                                // 只在还没添加到历史时显示流式内容
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Markdown(visionService.recognizedText)
+                                        .textSelection(.enabled)
+                                        .markdownTheme(.docC)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    
+                                    if visionService.isProcessing {
+                                        Text("●")
+                                            .font(.caption)
+                                            .foregroundColor(.accentColor)
+                                            .opacity(0.8)
+                                    }
+                                }
+                                .padding(12)
+                                .background(Color(.windowBackgroundColor).opacity(0.5))
+                                .cornerRadius(12)
                             }
-                            .padding(.top, 4)
                         }
                         
-                        // 4. 建议按钮
-                        if !visionService.suggestedActions.isEmpty {
+                        // 建议按钮（只在最后显示）
+                        if !visionService.suggestedActions.isEmpty && !visionService.isProcessing {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("💡 深入了解")
                                     .font(.caption)
@@ -213,19 +298,33 @@ struct FloatingResultView: View {
                                                 .cornerRadius(10)
                                         }
                                         .buttonStyle(.plain)
-                                        .disabled(visionService.isProcessing)
                                     }
                                 }
                             }
                             .padding(.top, 8)
                         }
+                        
+                        // 用于滚动到底部的锚点
+                        Color.clear
+                            .frame(height: 1)
+                            .id("bottom")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .frame(maxWidth: .infinity)
+                .onChange(of: visionService.chatMessages.count) {
+                    withAnimation {
+                        scrollProxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .onChange(of: visionService.recognizedText) {
+                    withAnimation {
+                        scrollProxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
             }
-            .frame(maxWidth: .infinity)
             
             Divider()
                 .padding(.horizontal, 12)
