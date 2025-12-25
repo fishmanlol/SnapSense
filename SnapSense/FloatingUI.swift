@@ -155,6 +155,11 @@ struct FloatingResultView: View {
     @State private var userQuestion: String = ""
     @FocusState private var isInputFocused: Bool
     
+    // 用户一旦手动滚动离开底部，就停止自动滚动；用户滚回到底部再恢复
+    // 改为：每次 stream 开始自动 pin 到底部；一旦用户向上滚动，直到下次 stream 才恢复自动 pin
+    @State private var userPinnedScroll: Bool = false
+    @State private var scrollViewHeight: CGFloat = 0
+    
     
     // 模式标签
     @ViewBuilder
@@ -223,95 +228,113 @@ struct FloatingResultView: View {
             
             // 3. 聊天历史 + AI 分析结果
             ScrollViewReader { scrollProxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        // 显示聊天历史
-                        ForEach(visionService.chatMessages) { message in
-                            ChatBubbleView(message: message)
-                        }
+                GeometryReader { scrollGeo in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            // 显示聊天历史
+                            ForEach(visionService.chatMessages) { message in
+                                ChatBubbleView(message: message)
+                            }
                         
-                        // 1) suggestions：占位留空间，但视觉上隐藏；有 suggestions 且完成生成后再显示内容
-                        let showSuggestions = !visionService.suggestedActions.isEmpty && !visionService.isProcessing
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("💡 深入了解")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .opacity(showSuggestions ? 1.0 : 0.0)
-                            
-                            FlowLayout(spacing: 10) {
-                                if showSuggestions {
-                                    ForEach(visionService.suggestedActions, id: \.self) { action in
-                                        Button(action: {
-                                            visionService.recordSuggestionClick(topic: action)
-                                            visionService.askFollowUp(action)
-                                        }) {
-                                            Text(action)
+                            // 1) suggestions：占位留空间但隐藏；只在生成完成后显示内容
+                            let showSuggestions = !visionService.suggestedActions.isEmpty && !visionService.isProcessing
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("💡 深入了解")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .opacity(showSuggestions ? 1.0 : 0.0)
+                                
+                                FlowLayout(spacing: 10) {
+                                    if showSuggestions {
+                                        ForEach(visionService.suggestedActions, id: \.self) { action in
+                                            Button(action: {
+                                                visionService.recordSuggestionClick(topic: action)
+                                                visionService.askFollowUp(action)
+                                            }) {
+                                                Text(action)
+                                                    .font(.caption)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 8)
+                                                    .frame(maxWidth: 260, alignment: .leading)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .background(Color.accentColor.opacity(0.15))
+                                                    .foregroundColor(.accentColor)
+                                                    .cornerRadius(10)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    } else {
+                                        // 占位 chip：只用于占位高度，不可见
+                                        ForEach(["_", "_", "_"], id: \.self) { _ in
+                                            Text("placeholder")
                                                 .font(.caption)
                                                 .lineLimit(1)
-                                                .truncationMode(.tail)
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 8)
                                                 .frame(maxWidth: 260, alignment: .leading)
                                                 .fixedSize(horizontal: true, vertical: false)
-                                                .background(Color.accentColor.opacity(0.15))
-                                                .foregroundColor(.accentColor)
-                                                .cornerRadius(10)
+                                                .opacity(0.0)
                                         }
-                                        .buttonStyle(.plain)
-                                    }
-                                } else {
-                                    // 占位 chip：只用于占位高度，不可见
-                                    ForEach(["_", "_", "_"], id: \.self) { _ in
-                                        Text("placeholder")
-                                            .font(.caption)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 8)
-                                            .frame(maxWidth: 260, alignment: .leading)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .opacity(0.0)
                                     }
                                 }
                             }
-                        }
-                        // 固定高度：从一开始就占位，避免显示时撑开导致 jump
-                        .frame(height: 78, alignment: .topLeading)
-                        .transaction { txn in
-                            txn.animation = nil
-                        }
-                        .padding(.top, 8)
+                            .frame(height: 78, alignment: .topLeading) // 始终占位
+                            .transaction { txn in txn.animation = nil }
+                            .padding(.top, 8)
                         
-                        // 2) blue dot：始终占位，避免消失时高度变化导致 jump
-                        HStack {
-                            Text("●")
-                                .font(.caption)
-                                .foregroundColor(.accentColor)
-                                .opacity(visionService.isProcessing ? 0.8 : 0.0)
-                            Spacer()
+                            // 用于滚动到底部的锚点（同时用于判断用户是否在底部）
+                            Color.clear
+                                .frame(height: 1)
+                                .id("bottom")
+                                .background(
+                                    GeometryReader { bottomGeo in
+                                        Color.clear.preference(
+                                            key: BottomSentinelYPreferenceKey.self,
+                                            value: bottomGeo.frame(in: .named("scrollArea")).minY
+                                        )
+                                    }
+                                )
                         }
-                        .frame(height: 14)
-                        .padding(.top, 2)
-                        
-                        // 用于滚动到底部的锚点
-                        Color.clear
-                            .frame(height: 1)
-                            .id("bottom")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .coordinateSpace(name: "scrollArea")
+                    .frame(maxWidth: .infinity)
+                    .onAppear { scrollViewHeight = scrollGeo.size.height }
+                    .onChange(of: scrollGeo.size.height) { scrollViewHeight = scrollGeo.size.height }
+                    .onPreferenceChange(BottomSentinelYPreferenceKey.self) { bottomMinY in
+                        // bottomMinY <= scrollViewHeight 说明底部在可视范围内（接近底部）
+                        let atBottom = bottomMinY <= (scrollViewHeight + 16)
+                        // 仅在“stream 进行中”时检测用户是否向上滚动；
+                        // 一旦用户离开底部，就锁定（直到下一次 stream 才解锁）
+                        if visionService.isProcessing && !userPinnedScroll && !atBottom {
+                            userPinnedScroll = true
+                        }
+                    }
+                    .onChange(of: visionService.isProcessing) { isProcessing in
+                        // 每次 stream 开始：解锁并立即 pin 到底部
+                        if isProcessing {
+                            userPinnedScroll = false
+                            DispatchQueue.main.async {
+                                scrollProxy.scrollTo("bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .onChange(of: visionService.chatMessages.count) {
+                        // 只有用户未手动滚动离开底部时才自动滚动
+                        guard visionService.isProcessing, !userPinnedScroll else { return }
+                        scrollProxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                    .onChange(of: visionService.recognizedText) {
+                        // 流式输出期间频繁更新：仅在未 pinned 时跟随到底部
+                        guard visionService.isProcessing, !userPinnedScroll else { return }
+                        scrollProxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                    // suggestions 区域已固定高度占位，不需要再因为 suggestions 变化而 scrollTo
                 }
-                .frame(maxWidth: .infinity)
-                .onChange(of: visionService.chatMessages.count) {
-                    // 新增消息时不使用动画，避免插入截图/大块内容时出现跳动
-                    scrollProxy.scrollTo("bottom", anchor: .bottom)
-                }
-                .onChange(of: visionService.recognizedText) {
-                    // 流式输出期间频繁更新 recognizedText：
-                    // 不要用动画滚动，否则在布局变化（例如 suggestions 插入）时容易出现“jump”
-                    scrollProxy.scrollTo("bottom", anchor: .bottom)
-                }
-                // suggestions 区域已固定高度占位，不需要再因为 suggestions 变化而 scrollTo（否则容易产生 jump）
             }
             
             Divider()
@@ -425,6 +448,14 @@ struct VisualEffectView: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.material = material
         nsView.blendingMode = blendingMode
+    }
+}
+
+// ScrollView 底部探针的位置（用于判断用户是否滚离底部，从而禁用自动滚动）
+private struct BottomSentinelYPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = .greatestFiniteMagnitude
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 

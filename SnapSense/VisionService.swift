@@ -38,10 +38,22 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var lastRequestModel: String = "" // 本次请求实际使用的模型（用于 UI 展示，即使 API 不返回 usage）
     @Published var chatMessages: [ChatMessage] = []  // 当前 session 的聊天历史（用于 UI 显示）
     
-    // 当前流式输出对应的 assistant 消息 id（用于原地更新，避免 UI “jump”）
+    // 当前流式输出对应的 assistant 消息 id（用于原地更新，避免 UI "jump"）
     private var streamingAssistantMessageID: UUID?
     
+    // 当前流式请求的 task（用于在新输入时取消）
+    private var currentStreamTask: URLSessionDataTask?
+    private var currentStreamSession: URLSession?
+    
     private let baseURL = "https://api.openai.com/v1/chat/completions"
+    
+    /// 取消当前正在进行的流式请求
+    func cancelCurrentStream() {
+        currentStreamTask?.cancel()
+        currentStreamTask = nil
+        currentStreamSession?.invalidateAndCancel()
+        currentStreamSession = nil
+    }
     
     // 模型选择
     enum AIModel: String, CaseIterable {
@@ -477,6 +489,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         
         logTime("API 请求发送")
         
+        // 取消之前的流式请求
+        cancelCurrentStream()
+        
         // 重置流式缓冲
         streamBuffer = ""
         streamedContent = ""
@@ -486,6 +501,8 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         // 使用流式请求
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         let task = session.dataTask(with: request)
+        currentStreamSession = session
+        currentStreamTask = task
         task.resume()
     }
     
@@ -556,6 +573,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         
         logTime("API 请求发送 (follow-up)")
         
+        // 取消之前的流式请求
+        cancelCurrentStream()
+        
         // 重置流式缓冲
         streamBuffer = ""
         streamedContent = ""
@@ -565,6 +585,8 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         // 使用流式请求
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         let task = session.dataTask(with: request)
+        currentStreamSession = session
+        currentStreamTask = task
         task.resume()
     }
     
@@ -664,6 +686,9 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         
         logTime("API 请求发送")
         
+        // 取消之前的流式请求
+        cancelCurrentStream()
+        
         // 重置流式缓冲
         streamBuffer = ""
         streamedContent = ""
@@ -673,6 +698,8 @@ class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
         // 使用流式请求
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         let task = session.dataTask(with: request)
+        currentStreamSession = session
+        currentStreamTask = task
         task.resume()
     }
     
