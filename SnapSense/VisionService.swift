@@ -12,12 +12,11 @@ struct OCRResult {
     var isTextOnly: Bool {
         // 只看覆盖率：>= 80% 认为是纯文字
         let result = textCoverage >= 0.8
-        print("📊 OCR: 覆盖率=\(String(format: "%.1f", textCoverage*100))% → \(result ? "✅文字模式" : "🖼️图片模式")")
         return result
     }
 }
 
-class VisionService: ObservableObject {
+class VisionService: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var recognizedText: String = ""
     @Published var isProcessing: Bool = false
     @Published var suggestedActions: [String] = []
@@ -159,7 +158,7 @@ class VisionService: ObservableObject {
         \(profileContext)
         【你的任务】
         1. 先分类（内部判断，不要在回答中输出分类结果）：
-           - 代码/API/技术术语（如 MTLDevice、viewDidLoad）
+           - 代码/API/技术术语/专业名词（如 MTLDevice、viewDidLoad）
            - 外语自然语言（文档、文章、说明文字）
            - 用户母语文本
            - 图片/图表/UI截图
@@ -167,7 +166,7 @@ class VisionService: ObservableObject {
         
         2. 根据类型处理：
            - **代码/技术术语**：不翻译，直接解释其含义、用途、使用场景
-           - **外语自然语言**：按原文格式翻译（保留换行、段落、列表），然后空一行用通俗语言讲解
+           - **外语自然语言**：必须翻译成用户母语（\(userLanguage)），禁止返回原文！按原文格式翻译（保留换行、段落、列表），然后空一行用通俗语言讲解
            - **用户母语文本**：不翻译，直接分析要点
            - **图片/图表**：不翻译，只给结论性信息（3-8 条要点）
            - **错误信息**：给出原因和解决方案
@@ -176,6 +175,20 @@ class VisionService: ObservableObject {
            - 段落标题干净利落，不要废话（如"这是一段翻译"）
            - 翻译和讲解要分段，翻译标题用"翻译"，讲解标题用"通俗解释"
            - 用户明确要求翻译时才翻译图片中的文字
+        
+        4. 翻译禁忌（违反将被视为严重错误）：
+           - ❌ 禁止在"翻译"段落中保留原文
+           - ❌ 禁止输出"原文：xxx"或"英文原文：xxx"
+           - ❌ 禁止先输出原文再输出翻译
+           - ✅ 翻译段落必须只包含译文，不包含任何原文
+
+        5. 回答原则（非常重要）：
+           - 只回答截图中直接涉及的内容，不要发散延伸
+           - 不要主动补充"相关知识"、"延伸阅读"、"额外说明"
+           - 不要列举截图中没有出现的概念或技术
+           - 通俗解释要简洁，2-4 句话足够，不要写成教程
+           - 用户没问的不要主动解释
+           - 宁可回答太短，也不要啰嗦
 
         【输出格式 - 必须严格遵守（用于程序解析）】
         你必须只输出一个 JSON 对象，不能输出任何额外文字、不能使用 ``` 代码块、不能输出前后缀解释。
@@ -194,6 +207,7 @@ class VisionService: ObservableObject {
           • 如果文字很短，直接输出
           • 让回答的段落有结构感，不要写成一大段纯文字，该加粗加粗，该有小标题有小标题
           • 翻译和通俗解释要分开，每个是一个段落，翻译段落的标题是：翻译，通俗解释的标题是：通俗解释
+          • 翻译段落只能包含译文，绝对不能包含原文（英文/其他外语）
         - suggestions：必须恰好 3 个用户可能想深入了解的话题/概念：
           • 是截图内容中出现的、用户可能不完全理解或想深入的知识点
           • 用户点击后，AI 会解释该话题
@@ -205,12 +219,20 @@ class VisionService: ObservableObject {
         """
     }
     
+    // 时间追踪
+    private var analysisStartTime: Date?
+    private var lastStepTime: Date?
+    
     func analyzeImage(_ image: NSImage, customPrompt: String? = nil) {
         guard !apiKey.isEmpty else {
             self.recognizedText = "⚠️ 请先在设置中配置 OpenAI API Key"
             self.errorMessage = "API Key not configured"
             return
         }
+        
+        analysisStartTime = Date()
+        lastStepTime = analysisStartTime
+        print("⏱️ 开始分析...")
         
         isProcessing = true
         suggestedActions = []
@@ -224,22 +246,22 @@ class VisionService: ObservableObject {
         performOCR(on: image) { [weak self] ocrResult in
             guard let self = self else { return }
             
-            let userPrompt = (customPrompt?.isEmpty == false) ? customPrompt! : "帮我理解这个"
-            
+            let mode: String
             if let ocr = ocrResult, ocr.isTextOnly {
-                // 纯文字模式 - 只发送文字，省钱！
-                print("📝 使用纯文字模式 (\(ocr.text.count) 字符)")
+                mode = "文字模式"
                 self.usedTextMode = true
                 self.currentOCRText = ocr.text
-                self.currentBase64Image = "" // 清空图片
-                self.performTextOnlyAnalysis(text: ocr.text, userPrompt: userPrompt)
+                self.currentBase64Image = ""
             } else {
-                // 图片模式 - 发送图片（覆盖率不足）
-                if let ocr = ocrResult {
-                    print("🖼️ 使用图片模式 (识别 \(ocr.text.count) 字符, 覆盖率 \(String(format: "%.1f%%", ocr.textCoverage * 100)))")
-                } else {
-                    print("🖼️ 使用图片模式 (OCR 失败)")
-                }
+                mode = "图片模式"
+            }
+            self.logTime("OCR → \(mode)")
+            
+            let userPrompt = (customPrompt?.isEmpty == false) ? customPrompt! : "帮我理解这个"
+            
+            if self.usedTextMode {
+                self.performTextOnlyAnalysis(text: self.currentOCRText, userPrompt: userPrompt)
+            } else {
                 guard let optimizedData = self.optimizeImage(image) else {
                     DispatchQueue.main.async {
                         self.recognizedText = "无法优化图片数据"
@@ -247,11 +269,20 @@ class VisionService: ObservableObject {
                     }
                     return
                 }
+                self.logTime("图片压缩")
                 self.currentBase64Image = optimizedData.base64EncodedString()
                 self.currentOCRText = ocrResult?.text ?? ""
                 self.performAIAnalysis(userPrompt: userPrompt, isFirstMessage: true, useImage: true)
             }
         }
+    }
+    
+    private func logTime(_ step: String) {
+        guard let start = analysisStartTime, let lastStep = lastStepTime else { return }
+        let total = Date().timeIntervalSince(start)
+        let stepTime = Date().timeIntervalSince(lastStep)
+        lastStepTime = Date()
+        print("⏱️ [\(String(format: "%.1f", total))s] \(step) (+\(String(format: "%.1f", stepTime))s)")
     }
     
     // MARK: - OCR 识别
@@ -316,7 +347,6 @@ class VisionService: ObservableObject {
                 lineCount: lineCount
             )
             
-            print("📊 OCR: 字符=\(result.text.count), 行=\(lineCount), 覆盖率=\(String(format: "%.1f%%", textCoverageInContent * 100))")
             DispatchQueue.main.async {
                 completion(result)
             }
@@ -365,10 +395,14 @@ class VisionService: ObservableObject {
         // 纯文字模式用 textModelName（由用户/策略决定）
         let textModel = selectedModel.textModelName
         self.lastRequestModel = textModel
+        self.currentUserMessage = userMessage
+        self.currentModel = textModel
         
+        // 启用流式输出，并请求返回 usage 信息
         let body: [String: Any] = [
             "model": textModel,
-            "stream": false,
+            "stream": true,
+            "stream_options": ["include_usage": true],
             "messages": messages,
             "max_completion_tokens": 2000
         ]
@@ -383,23 +417,18 @@ class VisionService: ObservableObject {
             return
         }
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                self?.isProcessing = false
-                
-                if let error = error {
-                    self?.recognizedText = "请求失败: \(error.localizedDescription)"
-                    return
-                }
-                
-                guard let data = data else {
-                    self?.recognizedText = "未收到数据"
-                    return
-                }
-                
-                self?.handleAPIResponse(data: data, userMessage: userMessage, model: textModel)
-            }
-        }.resume()
+        logTime("API 请求发送")
+        
+        // 重置流式缓冲
+        streamBuffer = ""
+        streamedContent = ""
+        streamUsage = nil
+        recognizedText = ""
+        
+        // 使用流式请求
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
     }
     
     func askFollowUp(_ question: String) {
@@ -439,10 +468,14 @@ class VisionService: ObservableObject {
         
         let textModel = selectedModel.textModelName
         self.lastRequestModel = textModel
+        self.currentUserMessage = userMessage
+        self.currentModel = textModel
         
+        // 启用流式输出，并请求返回 usage 信息
         let body: [String: Any] = [
             "model": textModel,
-            "stream": false,
+            "stream": true,
+            "stream_options": ["include_usage": true],
             "messages": messages,
             "max_completion_tokens": 2000
         ]
@@ -457,23 +490,18 @@ class VisionService: ObservableObject {
             return
         }
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                self?.isProcessing = false
-                
-                if let error = error {
-                    self?.recognizedText = "请求失败: \(error.localizedDescription)"
-                    return
-                }
-                
-                guard let data = data else {
-                    self?.recognizedText = "未收到数据"
-                    return
-                }
-                
-                self?.handleAPIResponse(data: data, userMessage: userMessage, model: textModel)
-            }
-        }.resume()
+        logTime("API 请求发送 (follow-up)")
+        
+        // 重置流式缓冲
+        streamBuffer = ""
+        streamedContent = ""
+        streamUsage = nil
+        recognizedText = ""
+        
+        // 使用流式请求
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
     }
     
     private func optimizeImage(_ image: NSImage) -> Data? {
@@ -502,6 +530,12 @@ class VisionService: ObservableObject {
         
         return jpegData
     }
+    
+    // 流式输出相关
+    private var streamBuffer = ""
+    private var streamedContent = ""
+    private var currentUserMessage: [String: Any] = [:]
+    private var currentModel = ""
     
     private func performAIAnalysis(userPrompt: String, isFirstMessage: Bool, useImage: Bool) {
         guard let url = URL(string: baseURL) else { return }
@@ -538,15 +572,18 @@ class VisionService: ObservableObject {
         let actualModel: String
         if useImage && !selectedModel.supportsVision {
             actualModel = "gpt-4o"
-            print("⚠️ \(selectedModel.displayName) 不支持图片，回退到 GPT-4o")
         } else {
             actualModel = selectedModel.modelName
         }
         self.lastRequestModel = actualModel
+        self.currentUserMessage = userMessage
+        self.currentModel = actualModel
         
+        // 启用流式输出，并请求返回 usage 信息
         let body: [String: Any] = [
             "model": actualModel,
-            "stream": false,
+            "stream": true,
+            "stream_options": ["include_usage": true],
             "messages": messages,
             "max_completion_tokens": 2000
         ]
@@ -561,23 +598,164 @@ class VisionService: ObservableObject {
             return
         }
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                self?.isProcessing = false
-                
-                if let error = error {
-                    self?.recognizedText = "请求失败: \(error.localizedDescription)"
-                    return
-                }
-                
-                guard let data = data else {
-                    self?.recognizedText = "未收到数据"
-                    return
-                }
-                
-                self?.handleAPIResponse(data: data, userMessage: userMessage, model: actualModel)
+        logTime("API 请求发送")
+        
+        // 重置流式缓冲
+        streamBuffer = ""
+        streamedContent = ""
+        streamUsage = nil
+        recognizedText = ""
+        
+        // 使用流式请求
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
+    }
+    
+    // 流式 usage 信息
+    private var streamUsage: TokenUsage?
+    
+    // 处理流式数据
+    private func processStreamData(_ data: Data) {
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        streamBuffer += text
+        
+        // SSE 格式：每行以 "data: " 开头
+        let lines = streamBuffer.components(separatedBy: "\n")
+        streamBuffer = ""
+        
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            
+            if trimmed.isEmpty {
+                continue
             }
-        }.resume()
+            
+            if trimmed == "data: [DONE]" {
+                // 流结束
+                DispatchQueue.main.async {
+                    self.logTime("✅ 流式输出完成")
+                    self.isProcessing = false
+                    // 应用 usage 信息
+                    if let usage = self.streamUsage {
+                        self.lastTokenUsage = usage
+                    }
+                    self.finalizeStreamResponse()
+                }
+                return
+            }
+            
+            if trimmed.hasPrefix("data: ") {
+                let jsonStr = String(trimmed.dropFirst(6))
+                if let jsonData = jsonStr.data(using: .utf8),
+                   let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                    
+                    // 检查是否有 usage 信息（流式最后一个 chunk 会包含）
+                    if let usage = json["usage"] as? [String: Any] {
+                        let promptTokens = usage["prompt_tokens"] as? Int ?? 0
+                        let completionTokens = usage["completion_tokens"] as? Int ?? 0
+                        let totalTokens = usage["total_tokens"] as? Int ?? 0
+                        self.streamUsage = TokenUsage(
+                            promptTokens: promptTokens,
+                            completionTokens: completionTokens,
+                            totalTokens: totalTokens,
+                            model: self.currentModel
+                        )
+                    }
+                    
+                    // 处理内容
+                    if let choices = json["choices"] as? [[String: Any]],
+                       let delta = choices.first?["delta"] as? [String: Any],
+                       let content = delta["content"] as? String {
+                        
+                        streamedContent += content
+                        
+                        // 实时更新 UI - 尝试从 JSON 中提取 answer_markdown
+                        let currentContent = self.streamedContent
+                        DispatchQueue.main.async {
+                            // 首次收到内容时记录
+                            if self.recognizedText.isEmpty {
+                                self.logTime("首个 token 到达")
+                            }
+                            // 尝试实时提取 answer_markdown 内容
+                            self.recognizedText = self.extractAnswerFromPartialJSON(currentContent)
+                        }
+                    }
+                }
+            } else {
+                // 不完整的行，保留到下次处理
+                streamBuffer = trimmed
+            }
+        }
+    }
+    
+    // 从部分 JSON 中提取 answer_markdown 内容（用于流式显示）
+    private func extractAnswerFromPartialJSON(_ content: String) -> String {
+        // 如果内容不是 JSON 格式，直接返回原内容
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.hasPrefix("{") {
+            // 不是 JSON，直接显示
+            return content
+        }
+        
+        // 查找 "answer_markdown": " 开始位置
+        guard let startMarker = content.range(of: "\"answer_markdown\"") else {
+            // 还没收到 answer_markdown 字段
+            return "正在生成回答..."
+        }
+        
+        // 找到 ": " 后的内容开始位置
+        let afterMarker = content[startMarker.upperBound...]
+        guard let colonQuote = afterMarker.range(of: ": \"") ?? afterMarker.range(of: ":\"") else {
+            return "正在生成回答..."
+        }
+        
+        let contentStart = afterMarker[colonQuote.upperBound...]
+        
+        // 尝试找到结束引号（处理转义）
+        var result = ""
+        var escaped = false
+        for char in contentStart {
+            if escaped {
+                // 处理转义字符
+                switch char {
+                case "n": result += "\n"
+                case "t": result += "\t"
+                case "\"": result += "\""
+                case "\\": result += "\\"
+                default: result += String(char)
+                }
+                escaped = false
+            } else if char == "\\" {
+                escaped = true
+            } else if char == "\"" {
+                // 结束引号
+                break
+            } else {
+                result += String(char)
+            }
+        }
+        
+        return result.isEmpty ? "正在生成回答..." : result
+    }
+    
+    // 流结束后处理
+    private func finalizeStreamResponse() {
+        // 尝试解析 JSON 格式的响应
+        if let parsed = parseJSONOnlyResponse(streamedContent) {
+            self.recognizedText = parsed.answer
+            self.suggestedActions = parsed.suggestions
+            
+            if let summary = parsed.summary, !summary.isEmpty {
+                var profile = UserProfile.load()
+                profile.updateSummaryIfNeeded(summary)
+            }
+        }
+        // 如果不是 JSON 格式，保留原始内容（已经显示）
+        
+        // 更新对话历史
+        self.conversationHistory.append(currentUserMessage)
+        self.conversationHistory.append(["role": "assistant", "content": streamedContent])
     }
     
     private func handleAPIResponse(data: Data, userMessage: [String: Any], model: String = "gpt-4o") {
@@ -599,10 +777,8 @@ class VisionService: ObservableObject {
                         totalTokens: totalTokens,
                         model: model
                     )
-                    print("📊 Token: \(totalTokens) (\(promptTokens)+\(completionTokens)), 模型: \(model), 费用: \(self.lastTokenUsage?.costString ?? "?")")
                 } else {
                     // API 没有返回 usage 信息，创建占位
-                    print("⚠️ API 未返回 usage 信息，模型: \(model)")
                     self.lastTokenUsage = TokenUsage(
                         promptTokens: 0,
                         completionTokens: 0,
@@ -616,16 +792,11 @@ class VisionService: ObservableObject {
                    let message = firstChoice["message"] as? [String: Any],
                    let content = message["content"] as? String {
                     
-                    // 调试输出：打印 ChatGPT 返回的原始内容
-                    print("━━━━━━━━━━ ChatGPT 返回内容 ━━━━━━━━━━")
-                    print(content)
-                    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-                    
                     self.parseResponse(content)
+                    self.logTime("✅ 分析完成")
                     self.conversationHistory.append(userMessage)
                     self.conversationHistory.append(["role": "assistant", "content": content])
                 } else {
-                    print("❌ 无法解析 AI 响应，原始 JSON: \(json)")
                     self.recognizedText = "未能解析 AI 响应内容"
                 }
             }
@@ -862,7 +1033,6 @@ class VisionService: ObservableObject {
                     isExpert: false
                 )
             }
-            print("📝 本地记录(旧格式): \(topics)")
         }
     }
     
@@ -896,7 +1066,6 @@ class VisionService: ObservableObject {
             profile.save()
         }
         
-        print("📝 本地记录: topics=\(response.topics), type=\(interactionType), level=\(response.userLevel)")
     }
     
     // 用户点击建议按钮时调用（本地记录）
@@ -928,11 +1097,9 @@ class VisionService: ObservableObject {
         let manager = PendingInteractionsManager.shared
         
         guard manager.needsMerge else {
-            print("📅 无需合并（上次合并未满1天或无待处理数据）")
             return
         }
         
-        print("🔄 开始每日合并... 待处理: \(manager.pendingCount) 条")
         performDailyMerge()
     }
     
@@ -941,11 +1108,9 @@ class VisionService: ObservableObject {
         let manager = PendingInteractionsManager.shared
         
         guard manager.pendingCount > 0 else {
-            print("📅 启动合并：无待处理数据")
             return
         }
         
-        print("🚀 启动时合并... 待处理: \(manager.pendingCount) 条")
         performDailyMerge()
     }
     
@@ -1015,19 +1180,16 @@ class VisionService: ObservableObject {
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         } catch {
-            print("❌ 合并请求序列化失败")
             return
         }
         
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 if let error = error {
-                    print("❌ 合并请求失败: \(error.localizedDescription)")
                     return
                 }
                 
                 guard let data = data else {
-                    print("❌ 合并未收到数据")
                     return
                 }
                 
@@ -1043,14 +1205,12 @@ class VisionService: ObservableObject {
                   let firstChoice = choices.first,
                   let message = firstChoice["message"] as? [String: Any],
                   let content = message["content"] as? String else {
-                print("❌ 合并响应解析失败")
                 return
             }
             
             // 提取 JSON 映射
             guard let jsonStart = content.firstIndex(of: "{"),
                   let jsonEnd = content.lastIndex(of: "}") else {
-                print("❌ 未找到 JSON 映射")
                 applyInteractionsWithoutMerge(pendingInteractions)
                 return
             }
@@ -1058,18 +1218,15 @@ class VisionService: ObservableObject {
             let jsonString = String(content[jsonStart...jsonEnd])
             guard let jsonData = jsonString.data(using: .utf8),
                   let mapping = try? JSONDecoder().decode([String: String].self, from: jsonData) else {
-                print("❌ JSON 映射解析失败")
                 applyInteractionsWithoutMerge(pendingInteractions)
                 return
             }
             
-            print("✅ AI 返回话题映射: \(mapping)")
             
             // 应用映射并更新 profile
             applyMergedInteractions(pendingInteractions, mapping: mapping)
             
         } catch {
-            print("❌ 合并处理失败: \(error.localizedDescription)")
             applyInteractionsWithoutMerge(pendingInteractions)
         }
     }
@@ -1112,7 +1269,6 @@ class VisionService: ObservableObject {
             // 打印合并详情
             if topicInteractions.count > 1 {
                 let originalTopics = topicInteractions.map { $0.rawTopic }
-                print("🔗 合并 \(topicInteractions.count) 个话题 → \(topic): \(originalTopics)")
             }
             
             // 应用置信度（使用计算好的总增量）
@@ -1127,7 +1283,6 @@ class VisionService: ObservableObject {
         profile.save()
         manager.clearPending()
         
-        print("✅ 每日合并完成: \(interactions.count) 条交互 → \(groupedByTopic.count) 个话题")
     }
     
     private func applyInteractionsWithoutMerge(_ interactions: [PendingInteraction]) {
@@ -1145,8 +1300,21 @@ class VisionService: ObservableObject {
         
         profile.save()
         manager.clearPending()
-        
-        print("⚠️ 使用原始话题名称更新（AI 合并失败）")
+    }
+    
+    // MARK: - URLSessionDataDelegate (流式输出)
+    
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        processStreamData(data)
+    }
+    
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        DispatchQueue.main.async {
+            if let error = error {
+                self.recognizedText = "请求失败: \(error.localizedDescription)"
+                self.isProcessing = false
+            }
+        }
     }
 }
 

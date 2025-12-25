@@ -159,7 +159,8 @@ struct FloatingResultView: View {
             // 3. AI 分析结果
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if visionService.isProcessing {
+                    // 流式输出：有内容就显示，即使还在处理中
+                    if visionService.recognizedText.isEmpty && visionService.isProcessing {
                         HStack(spacing: 10) {
                             ProgressView()
                                 .scaleEffect(0.8)
@@ -169,12 +170,23 @@ struct FloatingResultView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 30)
-                    } else {
+                    } else if !visionService.recognizedText.isEmpty {
                         // 使用 MarkdownUI 渲染（支持完整 Markdown：标题、列表、代码块等）
                         Markdown(visionService.recognizedText)
                             .textSelection(.enabled)
                             .markdownTheme(.docC)  // 使用 Apple Doc 风格主题
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        
+                        // 如果还在处理中，显示打字指示器
+                        if visionService.isProcessing {
+                            HStack(spacing: 4) {
+                                Text("●")
+                                    .font(.caption)
+                                    .foregroundColor(.accentColor)
+                                    .opacity(0.8)
+                            }
+                            .padding(.top, 4)
+                        }
                         
                         // 4. 建议按钮
                         if !visionService.suggestedActions.isEmpty {
